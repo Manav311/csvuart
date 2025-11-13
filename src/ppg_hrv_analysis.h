@@ -1,9 +1,6 @@
 #ifndef PPG_HRV_ANALYSIS_H
 #define PPG_HRV_ANALYSIS_H
 
-#include <zephyr/logging/log.h>
-LOG_MODULE_REGISTER(your_module_name); // e.g., LOG_MODULE_REGISTER(hr_peak)
-
 #include <stdio.h>
 #include <zephyr/kernel.h>
 #include <math.h>
@@ -51,13 +48,13 @@ typedef struct {
 // Utility function prototypes
 float custom_mean(const float *arr, int length);
 float custom_std(const float *arr, int length);
-float custom_median(float *arr, int length);
+float custom_median(const float *arr, int length); // Changed to const
 float custom_max(const float *arr, int length);
 float custom_min(const float *arr, int length);
 void custom_diff(const float *arr, int length, float *output);
 void manual_sort(float *arr, int length);
-void manual_sort_int(int *arr, int length);
-float robust_mad(float *arr, int length);
+void manual_sort_int(int *arr, int length); 
+float robust_mad(const float *arr, int length); // Changed to const
 void reverse_array(const float *arr, int length, float *output);
 void remove_dc_offset(const float *input, int length, float *output);
 

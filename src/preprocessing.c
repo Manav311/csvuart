@@ -1,7 +1,7 @@
 #include "ppg_hrv_analysis.h"
 
 #include <zephyr/logging/log.h>
-LOG_MODULE_REGISTER(your_module_name); // e.g., LOG_MODULE_REGISTER(hr_peak)
+LOG_MODULE_REGISTER(preprocessing, CONFIG_LOG_DEFAULT_LEVEL);
 
 // PPG Filter coefficients (Butterworth 4th order, 0.5-15 Hz @ 200 Hz)
 static const float PPG_B[] = {
@@ -34,117 +34,99 @@ static const float ACC_A[] = {
 static const int ACC_FILTER_ORDER = 9;
 
 void preprocess_ppg(const float *seg_raw, int win_samp, float *seg_filt) {
-    // Step 1: Median filter
-    float *seg_med = (float*)k_malloc(win_samp * sizeof(float));
-    custom_median_filter(seg_raw, win_samp, seg_med);
-    
-    // Step 2: Remove DC offset
-    float *x0 = (float*)k_malloc(win_samp * sizeof(float));
-    remove_dc_offset(seg_med, win_samp, x0);
-    
-    // Step 3: Calculate padding length
+    // Step 1: Calculate padding length
     int M = PPG_FILTER_ORDER;
     int pad_len = 3 * (M - 1);
     if (pad_len > win_samp - 2) {
         pad_len = win_samp - 2;
     }
-    if (pad_len < 1) {
-        pad_len = 1;
-    }
-    
-    // Step 4: Even mirror padding
+    pad_len = MAX(1, pad_len);
+
+    // Step 2: Allocate memory for padded signals. These will be reused.
     int padded_len = win_samp + 2 * pad_len;
-    float *xp = (float*)k_malloc(padded_len * sizeof(float));
-    even_mirror_pad(x0, win_samp, pad_len, xp);
-    
-    // Step 5: Forward IIR filter
-    float *y_fwd = (float*)k_malloc(padded_len * sizeof(float));
-    iir_filter_direct_form_i(xp, padded_len, PPG_B, PPG_FILTER_ORDER, PPG_A, PPG_FILTER_ORDER, y_fwd);
-    
-    // Step 6: Reverse for backward pass
-    float *y_fwd_rev = (float*)k_malloc(padded_len * sizeof(float));
-    reverse_array(y_fwd, padded_len, y_fwd_rev);
-    
-    // Step 7: Backward IIR filter
-    float *y_bwd = (float*)k_malloc(padded_len * sizeof(float));
-    iir_filter_direct_form_i(y_fwd_rev, padded_len, PPG_B, PPG_FILTER_ORDER, PPG_A, PPG_FILTER_ORDER, y_bwd);
-    
-    // Step 8: Reverse back
-    float *y_fb = (float*)k_malloc(padded_len * sizeof(float));
-    reverse_array(y_bwd, padded_len, y_fb);
-    
-    // Step 9: Unpad
-    float *unpadded = (float*)k_malloc(win_samp * sizeof(float));
-    memcpy(unpadded, y_fb + pad_len, win_samp * sizeof(float));
-    
-    // Step 10: Final DC offset removal
-    remove_dc_offset(unpadded, win_samp, seg_filt);
-    
-    // Cleanup
-    k_free(seg_med);
-    k_free(x0);
-    k_free(xp);
-    k_free(y_fwd);
-    k_free(y_fwd_rev);
-    k_free(y_bwd);
-    k_free(y_fb);
-    k_free(unpadded);
+    float *buf1 = (float*)k_malloc(padded_len * sizeof(float));
+    float *buf2 = (float*)k_malloc(padded_len * sizeof(float));
+    if (!buf1 || !buf2) {
+        LOG_ERR("Failed to allocate memory for preprocessing buffers.");
+        if(buf1) k_free(buf1);
+        if(buf2) k_free(buf2);
+        memset(seg_filt, 0, win_samp * sizeof(float)); // Return zeroed signal on failure
+        return;
+    }
+
+    // Step 3: Median filter (output to seg_filt temporarily)
+    custom_median_filter(seg_raw, win_samp, seg_filt);
+
+    // Step 4: Remove DC offset and pad into buf1
+    remove_dc_offset(seg_filt, win_samp, seg_filt); // In-place
+    even_mirror_pad(seg_filt, win_samp, pad_len, buf1);
+
+    // Step 5: Forward IIR filter (buf1 -> buf2)
+    iir_filter_direct_form_i(buf1, padded_len, PPG_B, PPG_FILTER_ORDER, PPG_A, PPG_FILTER_ORDER, buf2);
+
+    // Step 6: Reverse for backward pass (buf2 -> buf1)
+    reverse_array(buf2, padded_len, buf1);
+
+    // Step 7: Backward IIR filter (buf1 -> buf2)
+    iir_filter_direct_form_i(buf1, padded_len, PPG_B, PPG_FILTER_ORDER, PPG_A, PPG_FILTER_ORDER, buf2);
+
+    // Step 8: Reverse back and unpad into final output buffer (buf2 -> seg_filt)
+    reverse_array(buf2, padded_len, buf1); // Reverse into buf1
+    memcpy(seg_filt, buf1 + pad_len, win_samp * sizeof(float)); // Unpad from buf1
+
+    // Step 9: Final DC offset removal (in-place)
+    remove_dc_offset(seg_filt, win_samp, seg_filt);
+
+    // Step 10: Cleanup
+    k_free(buf1);
+    k_free(buf2);
 }
 
 void preprocess_acc(const float *seg_raw, int win_samp, float *seg_filt) {
-    // Step 1: Median filter
-    float *seg_med = (float*)k_malloc(win_samp * sizeof(float));
-    custom_median_filter(seg_raw, win_samp, seg_med);
-    
-    // Step 2: Remove DC offset
-    float *x0 = (float*)k_malloc(win_samp * sizeof(float));
-    remove_dc_offset(seg_med, win_samp, x0);
-    
-    // Step 3: Calculate padding length
+    // Step 1: Calculate padding length
     int M = ACC_FILTER_ORDER;
     int pad_len = 3 * (M - 1);
     if (pad_len > win_samp - 2) {
         pad_len = win_samp - 2;
     }
-    if (pad_len < 1) {
-        pad_len = 1;
-    }
-    
-    // Step 4: Even mirror padding
+    pad_len = MAX(1, pad_len);
+
+    // Step 2: Allocate memory for padded signals. These will be reused.
     int padded_len = win_samp + 2 * pad_len;
-    float *xp = (float*)k_malloc(padded_len * sizeof(float));
-    even_mirror_pad(x0, win_samp, pad_len, xp);
-    
-    // Step 5: Forward IIR filter
-    float *y_fwd = (float*)k_malloc(padded_len * sizeof(float));
-    iir_filter_direct_form_i(xp, padded_len, ACC_B, ACC_FILTER_ORDER, ACC_A, ACC_FILTER_ORDER, y_fwd);
-    
-    // Step 6: Reverse for backward pass
-    float *y_fwd_rev = (float*)k_malloc(padded_len * sizeof(float));
-    reverse_array(y_fwd, padded_len, y_fwd_rev);
-    
-    // Step 7: Backward IIR filter
-    float *y_bwd = (float*)k_malloc(padded_len * sizeof(float));
-    iir_filter_direct_form_i(y_fwd_rev, padded_len, ACC_B, ACC_FILTER_ORDER, ACC_A, ACC_FILTER_ORDER, y_bwd);
-    
-    // Step 8: Reverse back
-    float *y_fb = (float*)k_malloc(padded_len * sizeof(float));
-    reverse_array(y_bwd, padded_len, y_fb);
-    
-    // Step 9: Unpad
-    float *unpadded = (float*)k_malloc(win_samp * sizeof(float));
-    memcpy(unpadded, y_fb + pad_len, win_samp * sizeof(float));
-    
-    // Step 10: Final DC offset removal
-    remove_dc_offset(unpadded, win_samp, seg_filt);
-    
-    // Cleanup
-    k_free(seg_med);
-    k_free(x0);
-    k_free(xp);
-    k_free(y_fwd);
-    k_free(y_fwd_rev);
-    k_free(y_bwd);
-    k_free(y_fb);
-    k_free(unpadded);
+    float *buf1 = (float*)k_malloc(padded_len * sizeof(float));
+    float *buf2 = (float*)k_malloc(padded_len * sizeof(float));
+    if (!buf1 || !buf2) {
+        LOG_ERR("Failed to allocate memory for ACC preprocessing buffers.");
+        if(buf1) k_free(buf1);
+        if(buf2) k_free(buf2);
+        memset(seg_filt, 0, win_samp * sizeof(float)); // Return zeroed signal on failure
+        return;
+    }
+
+    // Step 3: Median filter (output to seg_filt temporarily)
+    custom_median_filter(seg_raw, win_samp, seg_filt);
+
+    // Step 4: Remove DC offset and pad into buf1
+    remove_dc_offset(seg_filt, win_samp, seg_filt); // In-place
+    even_mirror_pad(seg_filt, win_samp, pad_len, buf1);
+
+    // Step 5: Forward IIR filter (buf1 -> buf2)
+    iir_filter_direct_form_i(buf1, padded_len, ACC_B, ACC_FILTER_ORDER, ACC_A, ACC_FILTER_ORDER, buf2);
+
+    // Step 6: Reverse for backward pass (buf2 -> buf1)
+    reverse_array(buf2, padded_len, buf1);
+
+    // Step 7: Backward IIR filter (buf1 -> buf2)
+    iir_filter_direct_form_i(buf1, padded_len, ACC_B, ACC_FILTER_ORDER, ACC_A, ACC_FILTER_ORDER, buf2);
+
+    // Step 8: Reverse back and unpad into final output buffer (buf2 -> seg_filt)
+    reverse_array(buf2, padded_len, buf1); // Reverse into buf1
+    memcpy(seg_filt, buf1 + pad_len, win_samp * sizeof(float)); // Unpad from buf1
+
+    // Step 9: Final DC offset removal (in-place)
+    remove_dc_offset(seg_filt, win_samp, seg_filt);
+
+    // Step 10: Cleanup
+    k_free(buf1);
+    k_free(buf2);
 }

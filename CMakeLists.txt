@@ -11,7 +11,10 @@ project(NONE)
 # NORDIC SDK APP START
 target_sources(app PRIVATE
   src/main.c
-  
+  src/peak_detection.c
+  # Add other signal processing source files here as well
+  src/preprocessing.c
+  src/utility_functions.c
 )
 
 # NORDIC SDK APP END

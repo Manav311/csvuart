@@ -1,6 +1,6 @@
 #include "ppg_hrv_analysis.h"
 #include <zephyr/logging/log.h>
-LOG_MODULE_REGISTER(your_module_name); // e.g., LOG_MODULE_REGISTER(hr_peak)
+LOG_MODULE_REGISTER(peak_detection, CONFIG_LOG_DEFAULT_LEVEL);
 
 #define MIN(a,b) ((a) < (b) ? (a) : (b))
 #define MAX(a,b) ((a) > (b) ? (a) : (b))
@@ -17,15 +17,24 @@ PeakDetectionResult vpg_peak_onset_detection(const float *seg_filt, int length, 
     // Calculate VPG (first derivative)
     int vpg_len = length - 1;
     float *vpg = (float*)k_malloc(vpg_len * sizeof(float));
+    if (!vpg) {
+        LOG_ERR("Failed to allocate memory for VPG signal");
+        return result; // Return empty result
+    }
     custom_diff(seg_filt, length, vpg);
-    
+
     result.vpg = vpg;
     result.vpg_length = vpg_len;
-    
+
     // ========== PEAK DETECTION ==========
-    
+
     // 1) Find raw zero-crossings of VPG: + to -
     DynamicArray *cand_pk = create_dynamic_array(100);
+    if (!cand_pk) {
+        LOG_ERR("Failed to create cand_pk dynamic array");
+        k_free(vpg);
+        return result;
+    }
     for (int i = 0; i < vpg_len - 1; i++) {
         if (vpg[i] > 0 && vpg[i + 1] <= 0) {
             append_dynamic_array(cand_pk, i + 1);
@@ -61,6 +70,13 @@ PeakDetectionResult vpg_peak_onset_detection(const float *seg_filt, int length, 
     int w_post = (int)round(0.15 * Fs);
     
     bool *keep = (bool*)k_malloc(cand_pk->length * sizeof(bool));
+    if (!keep) {
+        LOG_ERR("Failed to allocate memory for keep flags");
+        k_free_dynamic_array(cand_pk);
+        k_free(vpg);
+        return result;
+    }
+
     for (int k = 0; k < cand_pk->length; k++) {
         int i0 = (int)cand_pk->data[k];
         
@@ -102,6 +118,13 @@ PeakDetectionResult vpg_peak_onset_detection(const float *seg_filt, int length, 
     
     // Apply keep filter
     DynamicArray *filtered_cand_pk = create_dynamic_array(100);
+    if (!filtered_cand_pk) {
+        LOG_ERR("Failed to create filtered_cand_pk dynamic array");
+        k_free(keep);
+        k_free_dynamic_array(cand_pk);
+        k_free(vpg);
+        return result;
+    }
     for (int k = 0; k < cand_pk->length; k++) {
         if (keep[k]) {
             append_dynamic_array(filtered_cand_pk, cand_pk->data[k]);
@@ -118,6 +141,13 @@ PeakDetectionResult vpg_peak_onset_detection(const float *seg_filt, int length, 
     manual_sort(cand_pk->data, cand_pk->length);
     
     DynamicArray *peak_idx = create_dynamic_array(100);
+    if (!peak_idx) {
+        LOG_ERR("Failed to create peak_idx dynamic array");
+        k_free_dynamic_array(cand_pk);
+        k_free(vpg);
+        return result;
+    }
+
     if (cand_pk->length > 0) {
         append_dynamic_array(peak_idx, cand_pk->data[0]);
         
@@ -142,6 +172,12 @@ PeakDetectionResult vpg_peak_onset_detection(const float *seg_filt, int length, 
     
     // 1) Find raw zero-crossings (- to +)
     DynamicArray *cand_on = create_dynamic_array(100);
+    if (!cand_on) {
+        LOG_ERR("Failed to create cand_on dynamic array");
+        k_free_dynamic_array(peak_idx);
+        k_free(vpg);
+        return result;
+    }
     for (int i = 0; i < vpg_len - 1; i++) {
         if (vpg[i] < 0 && vpg[i + 1] >= 0) {
             append_dynamic_array(cand_on, i + 1);
@@ -169,6 +205,13 @@ PeakDetectionResult vpg_peak_onset_detection(const float *seg_filt, int length, 
     manual_sort(cand_on->data, cand_on->length);
     
     DynamicArray *onset_idx = create_dynamic_array(100);
+    if (!onset_idx) {
+        LOG_ERR("Failed to create onset_idx dynamic array");
+        k_free_dynamic_array(cand_on);
+        k_free_dynamic_array(peak_idx);
+        k_free(vpg);
+        return result;
+    }
     if (cand_on->length > 0) {
         append_dynamic_array(onset_idx, cand_on->data[0]);
         
@@ -229,7 +272,7 @@ PeakDetectionResult vpg_peak_onset_detection(const float *seg_filt, int length, 
     return result;
 }
 
-void k_free_peak_detection_result(PeakDetectionResult *result) {
+void free_peak_detection_result(PeakDetectionResult *result) {
     if (result->peaks) k_free(result->peaks);
     if (result->onsets) k_free(result->onsets);
     if (result->vpg) k_free(result->vpg);

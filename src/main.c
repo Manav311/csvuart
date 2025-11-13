@@ -25,6 +25,9 @@
 
 #include <stdlib.h>          /* for strtol */
 
+/* Include for the PPG/HRV signal processing library */
+#include "ppg_hrv_analysis.h"
+
 #define LOG_MODULE_NAME peripheral_uart
 /* Use identifier here, not a string variable */
 LOG_MODULE_REGISTER(peripheral_uart);
@@ -63,7 +66,6 @@ static void uart_cb(const struct device *dev, struct uart_event *evt, void *user
 	static size_t aborted_len;
 	struct uart_data_t *buf;
 	static uint8_t *aborted_buf;
-	static bool disable_req;
 
 	switch (evt->type) {
 	case UART_TX_DONE:
@@ -100,23 +102,13 @@ static void uart_cb(const struct device *dev, struct uart_event *evt, void *user
 		LOG_DBG("UART_RX_RDY");
 		buf = CONTAINER_OF(evt->data.rx.buf, struct uart_data_t, data[0]);
 		buf->len += evt->data.rx.len;
-
-		if (disable_req) {
-			return;
-		}
-
-		if ((evt->data.rx.buf[buf->len - 1] == '\n') ||
-		    (evt->data.rx.buf[buf->len - 1] == '\r')) {
-			disable_req = true;
-			uart_rx_disable(uart);
-		}
+		/* This event is triggered on every character or on timeout.
+		 * The buffer is pushed to the FIFO in the UART_RX_BUF_RELEASED event.
+		 */
 
 		break;
 
 	case UART_RX_DISABLED:
-		LOG_DBG("UART_RX_DISABLED");
-		disable_req = false;
-
 		buf = k_malloc(sizeof(*buf));
 		if (buf) {
 			buf->len = 0;
@@ -208,6 +200,7 @@ static int uart_init(void)
 	struct uart_data_t *tx;
 
 	if (!device_is_ready(uart)) {
+		LOG_ERR("UART device not ready");
 		return -ENODEV;
 	}
 
@@ -322,6 +315,18 @@ static void configure_gpio(void)
 	}
 }
 
+void led_blink_thread(void *a, void *b, void *c)
+{
+	ARG_UNUSED(a); ARG_UNUSED(b); ARG_UNUSED(c);
+
+	int blink_status = 0;
+
+	for (;;) {
+		dk_set_led(RUN_STATUS_LED, (++blink_status) % 2);
+		k_sleep(K_MSEC(RUN_LED_BLINK_INTERVAL));
+	}
+}
+
 int main(void)
 {
 	int blink_status = 0;
@@ -336,12 +341,8 @@ int main(void)
 	
 	LOG_INF("Peripheral UART sample started");
 
-	for (;;) {
-		dk_set_led(RUN_STATUS_LED, (++blink_status) % 2);
-		k_sleep(K_MSEC(RUN_LED_BLINK_INTERVAL));
-	}
-
-	return 0;
+	/* The main function should not have an infinite loop. Let threads handle work. */
+	return 0; /* main exits, but the kernel and threads continue to run */
 }
 
 /**
@@ -355,6 +356,16 @@ void uart_process_thread(void *a, void *b, void *c)
 {
 	ARG_UNUSED(a); ARG_UNUSED(b); ARG_UNUSED(c);
 
+	/* Dynamically allocate the large PPG buffer from the heap */
+	size_t buffer_size = (WIN_SAMP + STEP_SAMP);
+	float *ppg_data_buffer = k_malloc(buffer_size * sizeof(float));
+	int ppg_buffer_count = 0;
+
+	if (!ppg_data_buffer) {
+		LOG_ERR("Failed to allocate main PPG data buffer. Thread cannot continue.");
+		return; /* Exit thread */
+	}
+
 	for (;;) {
 		/* Wait for data from UART (this buf was pushed from uart_cb / RX path) */
 		struct uart_data_t *buf = k_fifo_get(&fifo_uart_rx_data, K_FOREVER);
@@ -363,60 +374,98 @@ void uart_process_thread(void *a, void *b, void *c)
 			continue;
 		}
 
-		/* parse the ASCII bytes in buf->data, which may contain multiple newline-delimited lines */
-		/* ensure buffer is NUL-terminated for safe string ops (space for NUL assumed in data size) */
+		/* Ensure buffer is NUL-terminated for safe string operations */
 		size_t len = buf->len;
 		if (len >= sizeof(buf->data)) {
-			/* clamp - ensure last byte is newline to parse last line, but NUL-terminate at end */
 			len = sizeof(buf->data) - 1;
 		}
 		buf->data[len] = '\0';
 
+		/* Parse numbers from the received buffer and add them to our PPG data buffer */
 		char *p = (char *)buf->data;
 		while (p && *p) {
-			/* skip leading whitespace/newlines */
+			/* Skip leading whitespace/newlines */
 			while (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t') p++;
 			if (!*p) break;
 
-			/* find end of line */
+			/* Find end of the number/line */
 			char *eol = p;
 			while (*eol && *eol != '\r' && *eol != '\n') eol++;
-
-			/* temporarily NUL-terminate the line */
 			char saved = *eol;
 			*eol = '\0';
 
-			/* parse integer, allow spaces and floats by using strtol (we used ints on PC side) */
-			/* strtol stops at first non-digit; it handles optional leading sign */
+			/* Parse number and add to PPG buffer */
 			char *endptr;
-			long v = strtol(p, &endptr, 10);
-			if (endptr != p) {
-				/* We have a parsed number; print exactly like your Python prints */
-				LOG_INF("%ld", v);
-			} else {
-				/* optionally handle lines where the number has decimal points: try strtod */
-				char *endptr2;
-				double dv = strtod(p, &endptr2);
-				if (endptr2 != p) {
-					long vi = (long)dv;
-					LOG_INF("%ld", vi);
+			double val = strtod(p, &endptr);
+			if (endptr > p) { /* A valid number was parsed */
+				if (ppg_buffer_count < buffer_size) {
+					ppg_data_buffer[ppg_buffer_count++] = (float)val;
+					/* Log progress every 1000 samples */
+					if (ppg_buffer_count % 1000 == 0) {
+						LOG_INF("Collected %d/%d PPG samples", ppg_buffer_count, WIN_SAMP);
+					}
+				} else {
+					/* Buffer is full, this indicates an issue or very fast data rate */
+					LOG_WRN("PPG data buffer overflow. Discarding data.");
 				}
-				/* otherwise skip garbage */
 			}
 
-			/* restore and move to next line */
 			*eol = saved;
 			p = eol;
 		}
 
-		/* free the buffer allocated by uart RX handling */
+		/* Free the UART buffer */
 		k_free(buf);
+
+		/* If we have enough data for at least one window, process it */
+		if (ppg_buffer_count >= WIN_SAMP) {
+			LOG_INF("Processing a window of %d PPG samples...", WIN_SAMP);
+
+			/* Allocate large buffers from the heap, not the stack */
+			float *ppg_filt = k_malloc(WIN_SAMP * sizeof(float));
+			if (!ppg_filt) {
+				LOG_ERR("Failed to allocate memory for ppg_filt. Skipping processing.");
+				/* Shift buffer and continue, to avoid getting stuck */
+				memmove(&ppg_data_buffer[0], &ppg_data_buffer[STEP_SAMP], (ppg_buffer_count - STEP_SAMP) * sizeof(float));
+				ppg_buffer_count -= STEP_SAMP;
+				continue;
+			}
+
+			preprocess_ppg(ppg_data_buffer, WIN_SAMP, ppg_filt);
+
+			PeakDetectionResult peaks = vpg_peak_onset_detection(ppg_filt, WIN_SAMP, FS);
+
+			if (peaks.peak_count >= 2) {
+				/* Calculate average Heart Rate in BPM */
+				float total_ibi_sec = 0;
+				for (int i = 0; i < peaks.peak_count - 1; i++) {
+					total_ibi_sec += (peaks.peaks[i+1] - peaks.peaks[i]) / (float)FS;
+				}
+				float mean_ibi_sec = total_ibi_sec / (peaks.peak_count - 1);
+				float heart_rate_bpm = 60.0f / mean_ibi_sec;
+				LOG_INF("Heart Rate: %.2f BPM", heart_rate_bpm);
+			} else {
+				LOG_WRN("Not enough peaks detected to calculate HR.");
+			}
+
+			free_peak_detection_result(&peaks);
+			k_free(ppg_filt); /* Free the heap memory */
+
+			/* Shift buffer data for next overlapping window */
+			memmove(&ppg_data_buffer[0], &ppg_data_buffer[STEP_SAMP], (ppg_buffer_count - STEP_SAMP) * sizeof(float));
+			ppg_buffer_count -= STEP_SAMP;
+		}
 	}
 }
 
 /* Define stack and priority for the UART processing thread */
-#define UART_PROCESS_STACKSIZE 2048
+/* Reduced for nRF54L15 limited RAM */
+#define UART_PROCESS_STACKSIZE 4096
 #define UART_PROCESS_PRIORITY 7
 
 K_THREAD_DEFINE(uart_process_thread_id, UART_PROCESS_STACKSIZE, uart_process_thread, NULL, NULL, NULL,
 		UART_PROCESS_PRIORITY, 0, 0);
+
+/* Define stack and priority for the LED blinking thread */
+K_THREAD_DEFINE(led_blink_thread_id, 512, led_blink_thread, NULL, NULL, NULL,
+		10, 0, 0);

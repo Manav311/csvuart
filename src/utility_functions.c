@@ -1,21 +1,50 @@
 #include "ppg_hrv_analysis.h"
 
 #include <zephyr/logging/log.h>
-LOG_MODULE_REGISTER(your_module_name); // e.g., LOG_MODULE_REGISTER(hr_peak)
+LOG_MODULE_REGISTER(utility_functions, CONFIG_LOG_DEFAULT_LEVEL);
 
 // ============ Dynamic Array Functions ============
 DynamicArray* create_dynamic_array(int initial_capacity) {
     DynamicArray *arr = (DynamicArray*)k_malloc(sizeof(DynamicArray));
+    if (!arr) {
+        LOG_ERR("Failed to allocate DynamicArray struct");
+        return NULL;
+    }
     arr->capacity = initial_capacity > 0 ? initial_capacity : 10;
     arr->length = 0;
     arr->data = (float*)k_malloc(arr->capacity * sizeof(float));
+    if (!arr->data) {
+        LOG_ERR("Failed to allocate data for DynamicArray");
+        k_free(arr);
+        return NULL;
+    }
     return arr;
 }
 
 void append_dynamic_array(DynamicArray *arr, float value) {
     if (arr->length >= arr->capacity) {
-        arr->capacity *= 2;
-        arr->data = (float*)realloc(arr->data, arr->capacity * sizeof(float));
+        // Use more conservative growth to reduce memory pressure
+        int new_capacity;
+        if (arr->capacity > 0) {
+            new_capacity = arr->capacity + (arr->capacity / 2); // 1.5x growth
+            if (new_capacity < arr->capacity + 10) {
+                new_capacity = arr->capacity + 10; // Minimum growth
+            }
+        } else {
+            new_capacity = 10; // Initial growth
+        }
+
+        float *new_data = (float*)k_malloc(new_capacity * sizeof(float));
+        if (!new_data) {
+            LOG_ERR("Failed to reallocate dynamic array (current=%d, requested=%d)",
+                    arr->capacity, new_capacity);
+            // This is a critical failure, but we'll just return to avoid a crash.
+            return;
+        }
+        memcpy(new_data, arr->data, arr->length * sizeof(float));
+        k_free(arr->data);
+        arr->data = new_data;
+        arr->capacity = new_capacity;
     }
     arr->data[arr->length++] = value;
 }
@@ -52,26 +81,42 @@ float custom_std(const float *arr, int length) {
     return sqrt(sum_sq / length);
 }
 
-float custom_median(float *arr, int length) {
+float custom_median(const float *arr, int length) {
     if (length <= 0) return 0.0;
-    
-    // Create a copy for sorting
-    float *sorted = (float*)k_malloc(length * sizeof(float));
-    memcpy(sorted, arr, length * sizeof(float));
-    
-    manual_sort(sorted, length);
-    
+
+    // Use stack allocation for very small arrays only, heap for others
+    // Small threshold to avoid stack overflow
+    #define MEDIAN_STACK_THRESHOLD 32
+    float stack_buffer[MEDIAN_STACK_THRESHOLD];
+    float *sorted_copy;
+    bool using_heap = false;
+
+    if (length <= MEDIAN_STACK_THRESHOLD) {
+        sorted_copy = stack_buffer;
+    } else {
+        sorted_copy = (float*)k_malloc(length * sizeof(float));
+        if (!sorted_copy) {
+            LOG_ERR("Failed to allocate memory for sorting in custom_median (length=%d)", length);
+            return 0.0;
+        }
+        using_heap = true;
+    }
+
+    memcpy(sorted_copy, arr, length * sizeof(float));
+    manual_sort(sorted_copy, length);
+
     float median_val;
     if (length % 2 == 1) {
-        median_val = sorted[length / 2];
+        median_val = sorted_copy[length / 2];
     } else {
-        median_val = 0.5 * (sorted[length / 2 - 1] + sorted[length / 2]);
+        median_val = 0.5 * (sorted_copy[length / 2 - 1] + sorted_copy[length / 2]);
     }
-    
-    k_free(sorted);
+
+    if (using_heap) {
+        k_free(sorted_copy);
+    }
     return median_val;
 }
-
 float custom_max(const float *arr, int length) {
     if (length <= 0) return 0.0;
     
@@ -129,21 +174,37 @@ void manual_sort_int(int *arr, int length) {
     }
 }
 
-float robust_mad(float *arr, int length) {
+float robust_mad(const float *arr, int length) {
     if (length <= 0) return 0.0;
-    
-    // Calculate median
+
+    // For very large arrays, use standard deviation as approximation
+    // MAD ≈ 0.6745 * std_dev for normal distributions
+    // This avoids expensive median calculations on large arrays
+    if (length > 1000) {
+        float std_val = custom_std(arr, length);
+        return 0.6745f * std_val; // MAD approximation
+    }
+
+    // For smaller arrays, use exact MAD calculation
     float median_val = custom_median(arr, length);
-    
-    // Calculate absolute deviations
+
+    // Allocate memory for absolute deviations
     float *abs_dev = (float*)k_malloc(length * sizeof(float));
+    if (!abs_dev) {
+        LOG_ERR("Failed to allocate memory for absolute deviations in robust_mad (length=%d)", length);
+        // Fallback to std approximation
+        float std_val = custom_std(arr, length);
+        return 0.6745f * std_val;
+    }
+
+    // Calculate absolute deviations
     for (int i = 0; i < length; i++) {
         abs_dev[i] = fabs(arr[i] - median_val);
     }
-    
-    // MAD is median of absolute deviations
+
+    // Calculate median of absolute deviations
     float mad_val = custom_median(abs_dev, length);
-    
+
     k_free(abs_dev);
     return mad_val;
 }
@@ -163,26 +224,36 @@ void remove_dc_offset(const float *input, int length, float *output) {
 
 // ============ Signal Processing Functions ============
 void custom_median_filter(const float *input, int length, float *output) {
+    // Use a static window on the stack to avoid heap fragmentation from repeated malloc/free.
+    // The window size is always 5.
+    float window_copy[5];
+
     for (int ii = 0; ii < length; ii++) {
         int L = (ii - 2 > 0) ? ii - 2 : 0;
         int R = (ii + 2 < length - 1) ? ii + 2 : length - 1;
         
         int window_size = R - L + 1;
-        float *window = (float*)k_malloc(window_size * sizeof(float));
-        
+        // Copy the window segment to a temporary buffer for sorting
         for (int k = 0; k < window_size; k++) {
-            window[k] = input[L + k];
+            window_copy[k] = input[L + k];
         }
         
-        output[ii] = custom_median(window, window_size);
-        k_free(window);
+        // Sort the temporary buffer in-place
+        manual_sort(window_copy, window_size);
+        
+        // Calculate median from the sorted copy
+        if (window_size % 2 == 1) {
+            output[ii] = window_copy[window_size / 2];
+        } else {
+            output[ii] = 0.5 * (window_copy[window_size / 2 - 1] + window_copy[window_size / 2]);
+        }
     }
 }
 
 void even_mirror_pad(const float *x, int length, int pad_len, float *xp) {
     // Left padding
     for (int i = 0; i < pad_len; i++) {
-        xp[i] = 2.0 * x[0] - x[pad_len - i];
+        xp[i] = 2.0 * x[0] - x[pad_len - 1 - i];
     }
     
     // Copy original signal
