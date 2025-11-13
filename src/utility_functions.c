@@ -265,14 +265,64 @@ void even_mirror_pad(const float *x, int length, int pad_len, float *xp) {
     }
 }
 
-void iir_filter_direct_form_i(const float *x, int x_len, const float *b, int b_len, 
+// Biquad filter using Direct Form II Transposed (most numerically stable)
+// Memory-efficient implementation: uses only ONE temporary buffer by ping-ponging
+void apply_biquad_filter(const float *x, int x_len, const BiquadCoeffs *sos, int num_sections, float *y) {
+    // Use Direct Form II Transposed for each biquad section
+    // This is the most numerically stable IIR filter implementation
+
+    // Strategy: For 2 sections, we only need ONE temp buffer
+    // Section 0: x -> y (output to final buffer first)
+    // Section 1: y -> y (in-place processing)
+
+    if (num_sections == 0) {
+        memcpy(y, x, x_len * sizeof(float));
+        return;
+    }
+
+    // Process first section: input -> output
+    BiquadCoeffs coeff = sos[0];
+    float z1 = 0.0f, z2 = 0.0f;
+
+    for (int n = 0; n < x_len; n++) {
+        float x_n = x[n];
+        float y_n = coeff.b0 * x_n + z1;
+        z1 = coeff.b1 * x_n - coeff.a1 * y_n + z2;
+        z2 = coeff.b2 * x_n - coeff.a2 * y_n;
+        y[n] = y_n;
+    }
+
+    // Process remaining sections in-place (y -> y)
+    for (int section = 1; section < num_sections; section++) {
+        coeff = sos[section];
+        z1 = 0.0f;
+        z2 = 0.0f;
+
+        for (int n = 0; n < x_len; n++) {
+            float x_n = y[n];  // Read from output buffer
+            float y_n = coeff.b0 * x_n + z1;
+            z1 = coeff.b1 * x_n - coeff.a1 * y_n + z2;
+            z2 = coeff.b2 * x_n - coeff.a2 * y_n;
+            y[n] = y_n;  // Write back to same buffer
+        }
+    }
+}
+
+void iir_filter_direct_form_i(const float *x, int x_len, const float *b, int b_len,
                                const float *a, int a_len, float *y) {
+    // This function is deprecated - kept for compatibility but not recommended
+    // High-order IIR filters in Direct Form I are numerically unstable
+    LOG_WRN("Using deprecated Direct Form I IIR filter - expect numerical instability");
+
     // Initialize output to zero
     memset(y, 0, x_len * sizeof(float));
-    
+
+    // Numerical stability threshold - prevent runaway feedback
+    const float MAX_OUTPUT = 1e6f;
+
     for (int n = 0; n < x_len; n++) {
         float acc = 0.0;
-        
+
         // Feed-forward (numerator)
         for (int k = 0; k < b_len; k++) {
             int idx = n - k;
@@ -280,15 +330,31 @@ void iir_filter_direct_form_i(const float *x, int x_len, const float *b, int b_l
                 acc += b[k] * x[idx];
             }
         }
-        
-        // Feedback (denominator)
+
+        // Feedback (denominator) - check for instability
         for (int k = 1; k < a_len; k++) {
             int idx = n - k;
             if (idx >= 0) {
-                acc -= a[k] * y[idx];
+                float feedback = a[k] * y[idx];
+                // Check for numerical instability
+                if (isnan(feedback) || isinf(feedback) || fabs(y[idx]) > MAX_OUTPUT) {
+                    LOG_ERR("IIR filter feedback unstable at n=%d, k=%d: y[%d]=%.6f, a[%d]=%.6f",
+                            n, k, idx, y[idx], k, a[k]);
+                    // Reset to prevent further instability
+                    y[n] = 0.0;
+                    return;
+                }
+                acc -= feedback;
             }
         }
-        
-        y[n] = acc;
+
+        // Divide by a[0] (normalize)
+        y[n] = acc / a[0];
+
+        // Clamp output to prevent runaway
+        if (isnan(y[n]) || isinf(y[n]) || fabs(y[n]) > MAX_OUTPUT) {
+            LOG_ERR("IIR filter output unstable at n=%d: y[n]=%.6f, acc=%.6f", n, y[n], acc);
+            y[n] = 0.0;
+        }
     }
 }

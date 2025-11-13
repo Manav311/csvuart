@@ -40,6 +40,8 @@ PeakDetectionResult vpg_peak_onset_detection(const float *seg_filt, int length, 
             append_dynamic_array(cand_pk, i + 1);
         }
     }
+
+    LOG_INF("Found %d raw zero-crossings in VPG", cand_pk->length);
     
     // 2) Snap to local MAX within ±40 ms
     int w_snap = (int)round(0.04 * Fs);
@@ -64,6 +66,15 @@ PeakDetectionResult vpg_peak_onset_detection(const float *seg_filt, int length, 
     float sig_mad = robust_mad((float*)seg_filt, length);
     float slope_min_pk = 0.7 * vpg_mad;
     float drop_min = 0.3 * sig_mad;
+
+    // Debug: Check VPG signal range
+    float vpg_min = vpg[0], vpg_max = vpg[0];
+    for (int i = 1; i < vpg_len; i++) {
+        if (vpg[i] < vpg_min) vpg_min = vpg[i];
+        if (vpg[i] > vpg_max) vpg_max = vpg[i];
+    }
+    LOG_INF("VPG range: [%.2f, %.2f], MAD=%.2f, slope_thresh=%.2f",
+            vpg_min, vpg_max, vpg_mad, slope_min_pk);
     
     // 4) Pre/post-slope checks + amplitude drop
     int w_pre = (int)round(0.08 * Fs);
@@ -130,6 +141,10 @@ PeakDetectionResult vpg_peak_onset_detection(const float *seg_filt, int length, 
             append_dynamic_array(filtered_cand_pk, cand_pk->data[k]);
         }
     }
+
+    LOG_INF("After threshold filtering: %d candidates remain (MAD thresholds: slope=%.2f, drop=%.2f)",
+            filtered_cand_pk->length, robust_mad(vpg, vpg_len) * 0.7f, robust_mad((float*)seg_filt, length) * 0.3f);
+
     k_free(keep);
     k_free_dynamic_array(cand_pk);
     cand_pk = filtered_cand_pk;
@@ -167,7 +182,9 @@ PeakDetectionResult vpg_peak_onset_detection(const float *seg_filt, int length, 
     }
     
     k_free_dynamic_array(cand_pk);
-    
+
+    LOG_INF("After refractory period: %d final peaks detected", peak_idx->length);
+
     // ========== ONSET DETECTION ==========
     
     // 1) Find raw zero-crossings (- to +)

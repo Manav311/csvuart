@@ -66,8 +66,16 @@ void free_dynamic_array(DynamicArray *arr);
 // Signal processing function prototypes
 void custom_median_filter(const float *input, int length, float *output);
 void even_mirror_pad(const float *x, int length, int pad_len, float *xp);
-void iir_filter_direct_form_i(const float *x, int x_len, const float *b, int b_len, 
+void iir_filter_direct_form_i(const float *x, int x_len, const float *b, int b_len,
                                const float *a, int a_len, float *y);
+
+// Biquad filter structure for numerical stability
+typedef struct {
+    float b0, b1, b2;  // Numerator coefficients
+    float a1, a2;      // Denominator coefficients (a0 = 1)
+} BiquadCoeffs;
+
+void apply_biquad_filter(const float *x, int x_len, const BiquadCoeffs *sos, int num_sections, float *y);
 
 // Preprocessing function prototypes
 void preprocess_ppg(const float *seg_raw, int win_samp, float *seg_filt);
