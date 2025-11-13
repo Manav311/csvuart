@@ -15,7 +15,7 @@
 // Constants
 #define FS 200                    // Sampling frequency in Hz
 #define WIN_SEC 30                // Window size in seconds
-#define OVL_SEC 25                // Overlap in seconds
+#define OVL_SEC 0                // Overlap in seconds
 #define WIN_SAMP (WIN_SEC * FS)   // Window size in samples (6000)
 #define STEP_SAMP ((WIN_SEC - OVL_SEC) * FS)  // Step size (1000)
 
